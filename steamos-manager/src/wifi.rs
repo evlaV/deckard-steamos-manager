@@ -9,7 +9,7 @@ use anyhow::{Result, bail, ensure};
 use config::builder::AsyncState;
 use config::{ConfigBuilder, FileFormat};
 use nix::sys::stat::{self, Mode};
-use num_enum::TryFromPrimitive;
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::ffi::OsStr;
 use std::fs::Permissions;
 use std::io::ErrorKind;
@@ -21,10 +21,12 @@ use strum::{Display, EnumString};
 use tempfile::Builder as TempFileBuilder;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::{debug, error};
 use udev::{Event, EventType};
-use zbus::Connection;
+use zbus::proxy::{CacheProperties, OwnerChangedStream};
+use zbus::{Connection, fdo};
 
 use crate::process::{run_script, script_output};
 use crate::systemd::{JobMode, SystemdUnit, daemon_reload};
@@ -50,6 +52,10 @@ const WIFI_BACKEND_PATHS: &[&str] = &[
 ];
 const WIFI_BACKEND_FILE: &str = "/etc/NetworkManager/conf.d/99-valve-wifi-backend.conf";
 
+const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
+const NM_INTERFACE: &str = "org.freedesktop.NetworkManager";
+pub(crate) const NM_POWERSAVE_PREFERENCE: &str = "WifiPowerSavePreference";
+
 #[derive(Display, EnumString, PartialEq, Debug, Copy, Clone, TryFromPrimitive)]
 #[strum(serialize_all = "snake_case", ascii_case_insensitive)]
 #[repr(u32)]
@@ -64,7 +70,7 @@ pub enum WifiDebugMode {
     Tracing = 1,
 }
 
-#[derive(Display, EnumString, PartialEq, Debug, Copy, Clone, TryFromPrimitive)]
+#[derive(Display, EnumString, PartialEq, Debug, Copy, Clone, TryFromPrimitive, IntoPrimitive)]
 #[strum(ascii_case_insensitive)]
 #[repr(u32)]
 pub enum WifiPowerManagement {
@@ -82,6 +88,16 @@ pub enum WifiPowerManagement {
         serialize = "1"
     )]
     Enabled = 1,
+}
+
+// NetworkManager's WifiPowerSavePreference is an i32 and reports -1 when there
+// is no preferencen.
+impl TryFrom<i32> for WifiPowerManagement {
+    type Error = anyhow::Error;
+
+    fn try_from(value: i32) -> Result<Self> {
+        Ok(WifiPowerManagement::try_from(u32::try_from(value)?)?)
+    }
 }
 
 impl From<WifiPowerManagement> for NmSettingWirelessPowersave {
@@ -407,7 +423,178 @@ async fn list_wifi_phys() -> Result<Vec<String>> {
         .collect())
 }
 
-pub(crate) async fn get_wifi_power_management_state() -> Result<WifiPowerManagement> {
+// NetworkManager builds with Valve's Wi-Fi performance patch own the power save
+// preference: it outranks the global wifi.powersave default, and NM applies it
+// to every client connection, along with any performance leases. Older builds
+// lack the method and the property, so callers fall back to iw and the drop-in.
+#[zbus::proxy(
+    interface = "org.freedesktop.NetworkManager",
+    default_service = "org.freedesktop.NetworkManager",
+    default_path = "/org/freedesktop/NetworkManager"
+)]
+trait NetworkManager {
+    /// 1 enables power save, 0 disables it, -1 clears the preference.
+    fn set_wifi_power_save_preference(&self, preference: i32) -> zbus::Result<()>;
+
+    /// 1, 0, or -1 when no preference is set.
+    #[zbus(property)]
+    fn wifi_power_save_preference(&self) -> zbus::Result<i32>;
+}
+
+fn is_missing_nm_method(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+        }
+        zbus::Error::FDO(err) => matches!(**err, fdo::Error::UnknownMethod(_)),
+        _ => false,
+    }
+}
+
+fn is_missing_nm_property(err: &zbus::Error) -> bool {
+    const MISSING: &[&str] = &[
+        "org.freedesktop.DBus.Error.UnknownProperty",
+        // GDBus answers a Get for a property it doesn't have with InvalidArgs
+        "org.freedesktop.DBus.Error.InvalidArgs",
+    ];
+    match err {
+        zbus::Error::MethodError(name, _, _) => MISSING.contains(&name.as_str()),
+        zbus::Error::FDO(err) => matches!(
+            **err,
+            fdo::Error::UnknownProperty(_) | fdo::Error::InvalidArgs(_)
+        ),
+        _ => false,
+    }
+}
+
+async fn nm_proxy(connection: &Connection) -> zbus::Result<NetworkManagerProxy<'static>> {
+    NetworkManagerProxy::builder(connection)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+}
+
+// Whether a call failed because NetworkManager isn't on the bus, or left it
+// before replying. It isn't D-Bus activatable, so nothing starts it for us.
+fn is_nm_unreachable(err: &zbus::Error) -> bool {
+    const UNREACHABLE: &[&str] = &[
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.NoReply",
+    ];
+    match err {
+        zbus::Error::MethodError(name, _, _) => UNREACHABLE.contains(&name.as_str()),
+        zbus::Error::FDO(err) => matches!(
+            **err,
+            fdo::Error::ServiceUnknown(_) | fdo::Error::NameHasNoOwner(_) | fdo::Error::NoReply(_)
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) struct WifiPowerManagementReader {
+    proxy: NetworkManagerProxy<'static>,
+    // Cached preference from NetworkManager, which is returned to the caller if
+    // NM is unreachable for some reason (e.g. restart).
+    last_nm_preference: Mutex<Option<WifiPowerManagement>>,
+}
+
+impl WifiPowerManagementReader {
+    pub(crate) async fn new(system: &Connection) -> Result<Self> {
+        Ok(Self {
+            proxy: nm_proxy(system).await?,
+            last_nm_preference: Mutex::new(None),
+        })
+    }
+
+    async fn get_last_nm_preference(&self) -> Option<WifiPowerManagement> {
+        *self.last_nm_preference.lock().await
+    }
+
+    async fn set_last_nm_preference(&self, preference: Option<WifiPowerManagement>) {
+        let mut last_nm_preference = self.last_nm_preference.lock().await;
+        *last_nm_preference = preference;
+    }
+
+    pub(crate) async fn store_nm_preference(&self, preference: i32) {
+        self.set_last_nm_preference(WifiPowerManagement::try_from(preference).ok())
+            .await;
+    }
+
+    // Reports the stored preference where NetworkManager has one, rather than
+    // the radio's state: a performance lease turns power save off without
+    // changing what the user picked.
+    pub(crate) async fn get_wifi_power_management_state(&self) -> Result<WifiPowerManagement> {
+        let preference = match self.proxy.wifi_power_save_preference().await {
+            Ok(preference) => WifiPowerManagement::try_from(preference).ok(),
+            Err(err) if is_missing_nm_property(&err) => None,
+            Err(err) if is_nm_unreachable(&err) => {
+                let preference = self.get_last_nm_preference().await;
+                debug!(
+                    "NetworkManager is unreachable ({err}), using its last preference {preference:?}"
+                );
+                preference
+            }
+            Err(err) => return Err(err.into()),
+        };
+        self.set_last_nm_preference(preference).await;
+        match preference {
+            Some(state) => Ok(state),
+            None => get_radio_power_management_state().await,
+        }
+    }
+}
+
+// zbus property change streams are driven by the proxy's property cache, which
+// is filled by a single GetAll. If NetworkManager isn't running yet when that
+// happens, the stream never yields anything, even after NetworkManager comes
+// up. Watch PropertiesChanged directly instead.
+pub(crate) async fn nm_properties_changed(
+    connection: &Connection,
+) -> Result<fdo::PropertiesChangedStream> {
+    let properties = fdo::PropertiesProxy::builder(connection)
+        .destination(NM_SERVICE)?
+        .path("/org/freedesktop/NetworkManager")?
+        .build()
+        .await?;
+    Ok(properties
+        .receive_properties_changed_with_args(&[(0, NM_INTERFACE)])
+        .await?)
+}
+
+// NetworkManager doesn't announce its properties when it starts, so a restart
+// has to be caught from the owner change. The new instance may answer
+// differently than the old one, e.g. if it was replaced by a build without the
+// preference API.
+pub(crate) async fn nm_owner_changed(
+    connection: &Connection,
+) -> Result<OwnerChangedStream<'static>> {
+    Ok(nm_proxy(connection)
+        .await?
+        .inner()
+        .receive_owner_changed()
+        .await?)
+}
+
+// Stores the preference in NetworkManager. Returns false if NM has no
+// preference API.
+async fn set_nm_powersave_preference(
+    state: WifiPowerManagement,
+    connection: &Connection,
+) -> Result<bool> {
+    let preference: u32 = state.into();
+    match nm_proxy(connection)
+        .await?
+        .set_wifi_power_save_preference(preference as i32)
+        .await
+    {
+        Ok(()) => Ok(true),
+        Err(err) if is_missing_nm_method(&err) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn get_radio_power_management_state() -> Result<WifiPowerManagement> {
     let mut found_any = false;
     for iface in list_wifi_interfaces().await? {
         let output =
@@ -428,6 +615,13 @@ pub(crate) async fn set_wifi_power_management_state(
     state: WifiPowerManagement,
     connection: &Connection,
 ) -> Result<()> {
+    // NetworkManager applies the preference itself, so there is nothing to
+    // write to the radio or the drop-in, and no reload
+    if set_nm_powersave_preference(state, connection).await? {
+        return Ok(());
+    }
+    debug!("NetworkManager has no Wi-Fi power save preference, setting the radio directly");
+
     // Manually set power management for runtime
     let str_state = match state {
         WifiPowerManagement::Disabled => "off",
@@ -966,7 +1160,7 @@ mod test {
         h.test.set_process_cb(process_output).await;
 
         assert_eq!(
-            get_wifi_power_management_state().await.expect("get"),
+            get_radio_power_management_state().await.expect("get"),
             WifiPowerManagement::Enabled
         );
     }
@@ -991,7 +1185,7 @@ mod test {
         h.test.set_process_cb(process_output).await;
 
         assert_eq!(
-            get_wifi_power_management_state().await.expect("get"),
+            get_radio_power_management_state().await.expect("get"),
             WifiPowerManagement::Disabled
         );
     }
@@ -1016,7 +1210,7 @@ mod test {
         h.test.set_process_cb(process_output).await;
 
         assert_eq!(
-            get_wifi_power_management_state().await.expect("get"),
+            get_radio_power_management_state().await.expect("get"),
             WifiPowerManagement::Enabled
         );
     }
@@ -1042,7 +1236,17 @@ mod test {
             "enabled": str = Enabled,
         });
         enum_on_off!(WifiPowerManagement => (Enabled, Disabled));
-        assert!(WifiPowerManagement::try_from(2).is_err());
+        assert!(WifiPowerManagement::try_from(2u32).is_err());
+        assert_eq!(
+            WifiPowerManagement::try_from(0i32).unwrap(),
+            WifiPowerManagement::Disabled
+        );
+        assert_eq!(
+            WifiPowerManagement::try_from(1i32).unwrap(),
+            WifiPowerManagement::Enabled
+        );
+        assert!(WifiPowerManagement::try_from(2i32).is_err());
+        assert!(WifiPowerManagement::try_from(-1i32).is_err());
         assert!(WifiPowerManagement::from_str("onf").is_err());
     }
 

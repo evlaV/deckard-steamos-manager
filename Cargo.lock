@@ -1225,6 +1225,7 @@ dependencies = [
  "nix 0.31.3",
  "num_enum",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "speech-dispatcher",

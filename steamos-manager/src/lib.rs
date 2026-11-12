@@ -33,6 +33,7 @@ mod manager;
 mod platform;
 mod process;
 mod sls;
+mod ssh_wifi_lease;
 mod sysfs;
 mod systemd;
 mod udev;

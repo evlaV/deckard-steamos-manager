@@ -24,6 +24,7 @@ use crate::manager::root::SteamOSManager;
 use crate::path;
 use crate::sls::ftrace::Ftrace;
 use crate::sls::{LogLayer, LogReceiver};
+use crate::ssh_wifi_lease::SshWifiLease;
 use crate::sysfs::SysfsWriterService;
 
 #[derive(Copy, Clone, Default, Deserialize, Debug)]
@@ -126,6 +127,9 @@ impl DaemonContext for RootContext {
         let connection = daemon.get_connection();
         let ftrace = Ftrace::init(&connection).await?;
         daemon.add_service(ftrace);
+
+        let ssh_wifi_lease = SshWifiLease::init(connection.clone());
+        daemon.add_service(ssh_wifi_lease);
 
         let ip = DeckService::init(connection);
         daemon.add_service(ip);

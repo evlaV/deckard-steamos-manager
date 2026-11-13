@@ -2423,7 +2423,7 @@ mod test {
 
         handle
             .test
-            .set_process_cb(|_, _| Ok((0, String::from("Interface wlan0"))))
+            .set_process_cb(|_, _| Ok((0, String::from("Interface wlan0\n\ttype managed"))))
             .await;
         crate::gpu::test::create_nodes(&config.gpu_nodes).await?;
         crate::power::test::create_nodes(&config.power_nodes).await?;

@@ -403,13 +403,17 @@ pub(crate) async fn set_wifi_backend(backend: WifiBackend, connection: &Connecti
 
 pub(crate) async fn list_wifi_interfaces() -> Result<Vec<String>> {
     let output = script_output("/usr/bin/iw", &["dev"]).await?;
-    Ok(output
-        .lines()
-        .filter_map(|line| match line.trim().split_once(' ') {
-            Some(("Interface", name)) => Some(name.to_string()),
-            _ => None,
-        })
-        .collect())
+    let mut stations = Vec::new();
+    let mut current = None;
+    for line in output.lines() {
+        match line.trim().split_once(' ') {
+            Some(("Interface", name)) => current = Some(name.to_string()),
+            Some(("type", "managed")) => stations.extend(current.take()),
+            Some(("type", _)) => current = None,
+            _ => (),
+        }
+    }
+    Ok(stations)
 }
 
 async fn list_wifi_phys() -> Result<Vec<String>> {
@@ -926,7 +930,7 @@ mod test {
             if args.len() > 2 {
                 bail!("Unknown query");
             }
-            Ok((0, String::from("Interface wlan0")))
+            Ok((0, String::from("Interface wlan0\n\ttype managed")))
         }
         h.test.set_process_cb(process_output).await;
 
@@ -1148,7 +1152,7 @@ mod test {
             ensure!(executable.to_string_lossy() == "/usr/bin/iw", "Not iw");
             ensure!(args[0] == "dev", "Not dev");
             if args.len() < 2 {
-                return Ok((0, String::from("Interface eth0")));
+                return Ok((0, String::from("Interface eth0\n\ttype managed")));
             }
             ensure!(args[1] == "eth0", "Not eth0");
             ensure!(args[3] == "power_save", "Not power_save");
@@ -1173,7 +1177,7 @@ mod test {
             ensure!(executable.to_string_lossy() == "/usr/bin/iw", "Not iw");
             ensure!(args[0] == "dev", "Not dev");
             if args.len() < 2 {
-                return Ok((0, String::from("Interface eth0")));
+                return Ok((0, String::from("Interface eth0\n\ttype managed")));
             }
             ensure!(args[1] == "eth0", "Not eth0");
             ensure!(args[3] == "power_save", "Not power_save");
@@ -1198,7 +1202,10 @@ mod test {
             ensure!(executable.to_string_lossy() == "/usr/bin/iw", "Not iw");
             ensure!(args[0] == "dev", "Not dev");
             if args.len() < 2 {
-                return Ok((0, String::from("Interface eth0\nInterface eth1")));
+                return Ok((
+                    0,
+                    String::from("Interface eth0\n\ttype managed\nInterface eth1\n\ttype managed"),
+                ));
             }
             ensure!(args[3] == "power_save", "Not power_save");
             match args[1].to_str() {

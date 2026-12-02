@@ -25,7 +25,7 @@ use tracing::{debug, error, info, warn};
 use zbus::fdo::{self, DBusProxy};
 use zbus::message::Header;
 use zbus::names::{BusName, OwnedBusName, UniqueName};
-use zbus::object_server::{Interface, SignalEmitter};
+use zbus::object_server::{Interface, InterfaceRef, SignalEmitter};
 use zbus::proxy::{Builder, CacheProperties, PropertyStream};
 use zbus::zvariant::{Fd, OwnedObjectPath};
 use zbus::{Connection, ObjectServer, Proxy, interface, zvariant};
@@ -64,7 +64,8 @@ use crate::session::{
     valid_desktop_sessions,
 };
 use crate::wifi::{
-    WifiBackend, get_wifi_backend, get_wifi_power_management_state, list_wifi_interfaces,
+    NM_POWERSAVE_PREFERENCE, WifiBackend, WifiPowerManagementReader, get_wifi_backend,
+    list_wifi_interfaces, nm_owner_changed, nm_properties_changed,
 };
 use crate::{SerialOrderValidator, Service};
 
@@ -277,10 +278,12 @@ struct WifiDebugDump1 {
 
 struct WifiPowerManagement1 {
     proxy: Proxy<'static>,
+    reader: WifiPowerManagementReader,
 }
 
 pub(crate) struct SignalRelayService {
     proxy: Proxy<'static>,
+    system: Connection,
     config1: Option<Config1Proxy<'static>>,
     session: Connection,
 }
@@ -1487,7 +1490,7 @@ impl WifiDebugDump1 {
 impl WifiPowerManagement1 {
     #[zbus(property)]
     async fn wifi_power_management_state(&self) -> fdo::Result<u32> {
-        match get_wifi_power_management_state().await {
+        match self.reader.get_wifi_power_management_state().await {
             Ok(state) => Ok(state as u32),
             Err(e) => Err(to_zbus_fdo_error(e)),
         }
@@ -1547,6 +1550,14 @@ impl Service for SignalRelayService {
             .interface::<_, HdmiCec2>(MANAGER_PATH)
             .await
             .ok();
+        let wifi_power_management1 = self
+            .session
+            .object_server()
+            .interface::<_, WifiPowerManagement1>(MANAGER_PATH)
+            .await
+            .ok();
+        let mut nm_properties_changed = nm_properties_changed(&self.system).await?;
+        let mut nm_owner_changed = nm_owner_changed(&self.system).await?;
 
         let mut max_charge_level_changed =
             self.proxy.receive_signal("MaxChargeLevelChanged").await?;
@@ -1591,6 +1602,43 @@ impl Service for SignalRelayService {
                         hdmi_cec2.get().await.suspend_tv_changed(emitter).await?;
                     }
                 },
+                Some(signal) = nm_properties_changed.next() => {
+                    let Ok(args) = signal.args() else {
+                        continue;
+                    };
+                    if !args.changed_properties().contains_key(NM_POWERSAVE_PREFERENCE)
+                        && !args.invalidated_properties().contains(&NM_POWERSAVE_PREFERENCE)
+                    {
+                        continue;
+                    }
+                    // Keep the value from the signal in case NetworkManager
+                    // is gone by the time the getter reads it back.
+                    if let (Some(wifi_power_management1), Some(preference)) = (
+                        wifi_power_management1.as_ref(),
+                        args.changed_properties().get(NM_POWERSAVE_PREFERENCE),
+                    ) && let Ok(preference) = i32::try_from(preference)
+                    {
+                        wifi_power_management1
+                            .get()
+                            .await
+                            .reader
+                            .store_nm_preference(preference)
+                            .await;
+                    }
+                    SignalRelayService::relay_wifi_power_management_state(
+                        wifi_power_management1.as_ref(),
+                    )
+                    .await;
+                },
+                Some(new_owner) = nm_owner_changed.next() => {
+                    if new_owner.is_none() {
+                        continue;
+                    }
+                    SignalRelayService::relay_wifi_power_management_state(
+                        wifi_power_management1.as_ref(),
+                    )
+                    .await;
+                },
                 Some(_) = SignalRelayService::expect(allow_standby_changed.as_mut()) => {
                     if let Some(hdmi_cec1) = hdmi_cec1.as_mut() {
                         let emitter = hdmi_cec1.signal_emitter();
@@ -1607,6 +1655,23 @@ impl Service for SignalRelayService {
 }
 
 impl SignalRelayService {
+    async fn relay_wifi_power_management_state(
+        wifi_power_management1: Option<&InterfaceRef<WifiPowerManagement1>>,
+    ) {
+        let Some(wifi_power_management1) = wifi_power_management1 else {
+            return;
+        };
+        let emitter = wifi_power_management1.signal_emitter();
+        if let Err(e) = wifi_power_management1
+            .get()
+            .await
+            .wifi_power_management_state_changed(emitter)
+            .await
+        {
+            warn!("Failed to signal the Wi-Fi power management state: {e}");
+        }
+    }
+
     async fn expect<'a, T>(
         signal: Option<&mut PropertyStream<'a, T>>,
     ) -> Option<<PropertyStream<'a, T> as tokio_stream::Stream>::Item>
@@ -1903,6 +1968,7 @@ pub(crate) async fn create_interfaces(
     };
     let wifi_power_management = WifiPowerManagement1 {
         proxy: proxy.clone(),
+        reader: WifiPowerManagementReader::new(&system).await?,
     };
 
     let object_server = session.object_server();
@@ -2043,6 +2109,7 @@ pub(crate) async fn create_interfaces(
     Ok(UserServices {
         signal_relay: SignalRelayService {
             proxy,
+            system: system.clone(),
             session: session.clone(),
             config1: hdmi_cec_config,
         },
@@ -2356,7 +2423,7 @@ mod test {
 
         handle
             .test
-            .set_process_cb(|_, _| Ok((0, String::from("Interface wlan0"))))
+            .set_process_cb(|_, _| Ok((0, String::from("Interface wlan0\n\ttype managed"))))
             .await;
         crate::gpu::test::create_nodes(&config.gpu_nodes).await?;
         crate::power::test::create_nodes(&config.power_nodes).await?;
